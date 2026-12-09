@@ -4400,15 +4400,30 @@ def parse_campaign(
             visualization_name = str(
                 visualization_api_entry.get("visualization_name", "") or ""
             )
-            normalized_video_variables = [
-                {
-                    "name": variable["name"],
-                    "source_dataset": variable.get("source_dataset", ""),
-                    "roles": role,
+            recorded_files_by_variable: Dict[str, set[str]] = {}
+            provenance_inputs = (activity_provenance or {}).get("inputs", [])
+            for association in [*display_variables, *provenance_inputs]:
+                source_file = association.get("source_dataset")
+                if source_file in series_by_dataset:
+                    recorded_files_by_variable.setdefault(association["name"], set()).add(source_file)
+
+            normalized_video_variables = []
+            for variable in display_variables:
+                name = variable["name"]
+                source_file = variable.get("source_dataset", "")
+                association: Dict[str, Any] = {
+                    "name": name,
+                    "source_dataset": source_file,
+                    "roles": list(variable.get("roles", [])),
                 }
-                for variable in display_variables
-                for role in variable.get("roles", [])
-            ]
+                series = series_by_dataset.get(source_file)
+                if series:
+                    recorded_files = recorded_files_by_variable.get(name, set())
+                    association["source_series"] = series
+                    association["source_series_files"] = [
+                        path for path in campaign_timeseries[series] if path in recorded_files
+                    ]
+                normalized_video_variables.append(association)
             for record in variable_records:
                 physical_var = record["physical_var"]
                 source_file = record["source_dataset"]
