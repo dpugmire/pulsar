@@ -1,17 +1,22 @@
-"""Serve local media payloads embedded in an ACA campaign."""
+"""Serve campaign media from embedded payloads and local archives."""
 
 import asyncio
-import mimetypes
 import math
+import mimetypes
+import os
 import re
 import sqlite3
 import subprocess
+import tarfile
 import tempfile
 import zlib
+from contextlib import closing
 from io import BytesIO
 from pathlib import Path
+from typing import BinaryIO
 
 _UUID_PATTERN = re.compile(r"^[0-9a-fA-F-]{16,64}$")
+_VIDEO_CHUNK_SIZE = 1024 * 1024
 
 
 def _read_embedded_file(
@@ -59,6 +64,89 @@ def _read_embedded_file(
 
 def read_embedded_video(campaign_path: str, dataset_uuid: str) -> bytes | None:
     return _read_embedded_file(campaign_path, dataset_uuid, "VIDEO")
+
+
+def _open_tar_video(
+    campaign_path: str, dataset_uuid: str
+) -> tuple[BinaryIO, int, int] | None:
+    """Open a local indexed member and return its stream, data offset and size."""
+    if not _UUID_PATTERN.fullmatch(str(dataset_uuid or "")):
+        return None
+    path = Path(campaign_path).expanduser()
+    try:
+        with closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)) as con:
+            rows = con.execute(
+                """
+                select dir.name, a.tarname, r.name, ai.offset, ai.offset_data, ai.size
+                from dataset as d
+                join replica as r on r.datasetid = d.rowid
+                join archiveidx as ai on ai.replicaid = r.rowid
+                                     and ai.archiveid = r.archiveid
+                join archive as a on a.rowid = ai.archiveid
+                join directory as dir on dir.rowid = a.dirid
+                where d.uuid = ? and upper(d.fileformat) = 'VIDEO'
+                  and d.deltime = 0 and r.deltime = 0 and coalesce(r.keyid, 0) = 0
+                  and lower(a.system) = 'fs' and a.tarname != '' and ai.filename = ''
+                order by r.rowid desc
+                """,
+                (dataset_uuid,),
+            ).fetchall()
+    except (sqlite3.Error, OSError):
+        return None
+
+    for directory, tarname, member_name, header_offset, data_offset, size in rows:
+        if not all(isinstance(value, int) for value in (header_offset, data_offset, size)):
+            continue
+        if header_offset < 0 or data_offset < header_offset + tarfile.BLOCKSIZE or size <= 0:
+            continue
+        stream = None
+        try:
+            tar_path = Path(directory).expanduser() / tarname
+            if not tar_path.is_file():
+                continue
+            stream = tar_path.open("rb", buffering=0)
+            if data_offset + size > os.fstat(stream.fileno()).st_size:
+                continue
+            # Read just this member's headers. This also handles long PAX names
+            # and checks that the index still points at the expected member.
+            stream.seek(header_offset)
+            with tarfile.open(fileobj=stream, mode="r:") as archive:
+                member = archive.next()
+            if (
+                member is None or not member.isfile() or member.issparse()
+                or member.name != member_name or member.offset_data != data_offset
+                or member.size != size
+            ):
+                continue
+            result = (stream, data_offset, size)
+            stream = None  # Ownership passes to the caller.
+            return result
+        except (OSError, TypeError, ValueError, OverflowError, tarfile.TarError):
+            continue
+        finally:
+            if stream is not None:
+                stream.close()
+    return None
+
+
+def _open_video(campaign_paths, dataset_uuid):
+    for path in campaign_paths:
+        payload = read_embedded_video(path, dataset_uuid)
+        if payload is not None:
+            return BytesIO(payload), 0, len(payload)
+        member = _open_tar_video(path, dataset_uuid)
+        if member is not None:
+            return member
+    return None
+
+
+def _video_chunks(stream, remaining):
+    while remaining:
+        chunk = stream.read(min(remaining, _VIDEO_CHUNK_SIZE))
+        if not chunk:
+            raise OSError("Video ended before the recorded size")
+        remaining -= len(chunk)
+        yield chunk
 
 
 def read_archived_image(
@@ -171,41 +259,42 @@ def register_campaign_media_route(server, campaign_path: str) -> None:
 
         async def video_handler(request):
             dataset_uuid = request.match_info.get("dataset_uuid", "")
-            payload = next(
-                (value for path in request_paths(request)
-                 if (value := read_embedded_video(path, dataset_uuid)) is not None),
-                None,
-            )
-            if payload is None:
-                raise web.HTTPNotFound(text="Embedded local video is unavailable")
+            source = await asyncio.to_thread(_open_video, request_paths(request), dataset_uuid)
+            if source is None:
+                raise web.HTTPNotFound(text="Local campaign video is unavailable")
 
+            stream, offset, size = source
             headers = {
                 "Accept-Ranges": "bytes",
                 "Cache-Control": "no-store",
+                "Content-Type": "video/mp4",
             }
-            byte_range = request.headers.get("Range", "")
-            if byte_range:
-                selected = _byte_range(byte_range, len(payload))
-                if selected is None:
-                    raise web.HTTPRequestRangeNotSatisfiable(
-                        headers={"Content-Range": f"bytes */{len(payload)}"}
-                    )
-                start, end = selected
-                headers["Content-Range"] = f"bytes {start}-{end}/{len(payload)}"
-                headers["Content-Length"] = str(end - start + 1)
-                return web.Response(
-                    status=206,
-                    body=payload[start : end + 1],
-                    content_type="video/mp4",
-                    headers=headers,
-                )
+            with stream:
+                start, end = 0, size - 1
+                status = 200
+                byte_range = request.headers.get("Range", "")
+                if byte_range:
+                    selected = _byte_range(byte_range, size)
+                    if selected is None:
+                        raise web.HTTPRequestRangeNotSatisfiable(
+                            headers={"Content-Range": f"bytes */{size}"}
+                        )
+                    start, end = selected
+                    headers["Content-Range"] = f"bytes {start}-{end}/{size}"
+                    status = 206
 
-            headers["Content-Length"] = str(len(payload))
-            return web.Response(
-                body=payload,
-                content_type="video/mp4",
-                headers=headers,
-            )
+                length = end - start + 1
+                headers["Content-Length"] = str(length)
+                response = web.StreamResponse(status=status, headers=headers)
+                if request.method == "HEAD":
+                    return response
+
+                await asyncio.to_thread(stream.seek, offset + start)
+                await response.prepare(request)
+                chunks = _video_chunks(stream, length)
+                while chunk := await asyncio.to_thread(next, chunks, b""):
+                    await response.write(chunk)
+                return response
 
         async def image_handler(request):
             dataset_uuid = request.match_info.get("dataset_uuid", "")
@@ -233,12 +322,17 @@ def register_campaign_media_route(server, campaign_path: str) -> None:
     server.controller.on_server_bind.add(on_server_bind)
 
 
-def _video_preview_bytes(payload, frame_index=None):
+def _video_preview_bytes(payload, frame_index=None, *, size=None):
     """Extract one movie frame using the existing FFmpeg dependency."""
     try:
         with tempfile.TemporaryDirectory(prefix="pulsar_preview_") as directory:
             movie = Path(directory) / "preview.mp4"
-            movie.write_bytes(payload)
+            if size is None:
+                movie.write_bytes(payload)
+            else:
+                with movie.open("wb") as output:
+                    for chunk in _video_chunks(payload, size):
+                        output.write(chunk)
             options = []
             if frame_index is None:
                 probe = subprocess.run(
@@ -265,14 +359,24 @@ def read_campaign_preview(descriptor):
     from PIL import Image
 
     payload = None
+    archived_video = ""
     if descriptor.get("video_uuid"):
         movie = read_embedded_video(descriptor["campaign_path"], descriptor["video_uuid"])
         if movie:
             payload = _video_preview_bytes(movie, descriptor.get("video_frame_index"))
+        else:
+            archived_video = descriptor["video_uuid"]
     if payload is None and descriptor.get("uuid"):
         result = read_archived_image(descriptor["campaign_path"], descriptor["uuid"])
         if result:
             payload = result[0]
+    if payload is None and archived_video:
+        member = _open_tar_video(descriptor["campaign_path"], archived_video)
+        if member is not None:
+            stream, offset, size = member
+            with stream:
+                stream.seek(offset)
+                payload = _video_preview_bytes(stream, descriptor.get("video_frame_index"), size=size)
     if payload is None and descriptor.get("variable_path"):
         from adios2 import FileReader
         from db import adios_image_to_png_bytes
