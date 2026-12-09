@@ -194,10 +194,10 @@ def _short_variable_name(value: Any) -> str:
 
 
 def _input_roles(item: Dict[str, Any]) -> List[str]:
-    roles = item.get("roles", [])
+    roles = item.get("roles")
     if isinstance(roles, list):
         return [_text(role).lower() for role in roles if _text(role)]
-    role = _text(item.get("role", "")).lower()
+    role = _text(roles if isinstance(roles, str) else item.get("role", "")).lower()
     return [role] if role else []
 
 
@@ -286,6 +286,7 @@ def _provenance_input_items(raw_inputs: Any) -> List[Dict[str, Any]]:
         priority = min((_role_priority(role) for role in roles), default=(60, index))
         source_label = _first_text(
             item,
+            "source_series",
             "_source_label",
             "source_label",
             "source_dataset",
@@ -306,14 +307,17 @@ def _provenance_input_items(raw_inputs: Any) -> List[Dict[str, Any]]:
         )
     )
     normalized: List[Dict[str, Any]] = []
-    seen = set()
+    seen = {}
     for item in items:
         name = str(item.get("_display_name", "") or "")
         source_label = str(item.get("_source_label", "") or "")
         key = (name.casefold(), source_label.casefold())
         if key in seen:
+            if item.get("source_series"):
+                first = seen[key]
+                first["roles"] = list(dict.fromkeys(_input_roles(first) + _input_roles(item)))
             continue
-        seen.add(key)
+        seen[key] = item
         item["_display_name"] = name
         item["_source_label"] = source_label
         normalized.append(item)
@@ -636,7 +640,21 @@ def _source_details(
         return _detail_rows(("Dataset", label))
     source_labels = _source_labels_from_inputs(input_items, label)
     if len(source_labels) <= 1:
-        return _detail_rows(("Dataset", source_labels[0] if source_labels else label))
+        source_label = source_labels[0] if source_labels else label
+        files = list(dict.fromkeys(
+            path for item in input_items
+            if item.get("source_series") == source_label
+            for path in item.get("source_series_files", [])
+        ))
+        if files:
+            return _detail_rows(
+                ("Series", source_label),
+                ("Source files", len(files)),
+                ("First file", files[0]),
+                ("Last file", files[-1] if len(files) > 1 else ""),
+                ("Files", files),
+            )
+        return _detail_rows(("Dataset", source_label))
     return _detail_rows(
         ("Sources", len(source_labels)),
         *(
