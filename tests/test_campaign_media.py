@@ -1,14 +1,21 @@
+import asyncio
 import io
 import sqlite3
 import tarfile
 import tempfile
 import unittest
 import zlib
+from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
+import numpy as np
+import pytest
+from adios2 import Stream
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
+from PIL import Image
 
 from db import CampaignDb
 from ingest_campaign import (
@@ -18,11 +25,145 @@ from ingest_campaign import (
 )
 from pulsar.campaign_media import (
     _byte_range,
+    _video_chunks,
     read_archived_image,
+    read_campaign_preview,
     read_embedded_video,
     register_campaign_media_route,
 )
 from sqlite_store import open_sqlite_collection
+
+
+@pytest.fixture
+def indexed_tar_video(tmp_path, monkeypatch):
+    manager_module = pytest.importorskip("hpc_campaign.manager")
+    from hpc_campaign.taridx import create_tar_index
+
+    monkeypatch.chdir(tmp_path)
+    campaign = tmp_path / "campaign.aca"
+    movie = Path("simulation") / ("a" * 110) / "diagnostic-images.mp4"
+    movie.parent.mkdir(parents=True)
+    payload = bytes(range(256)) * 5000 + b"end of movie"
+    movie.write_bytes(payload)
+    manager = manager_module.Manager(
+        archive=str(campaign), campaign_store=str(tmp_path), hostname="local"
+    )
+    try:
+        with Stream("analysis.bp", "w") as stream:
+            stream.begin_step()
+            stream.write("P", np.arange(4))
+            stream.end_step()
+        manager.data("analysis.bp", name="simulation/analysis")
+        manager.video(
+            movie, name="simulation/analysis/diagnostic-images",
+            sequence_name="simulation/analysis/visualizations/diagnostic-images",
+            source_dataset="simulation/analysis", variables=["P"], vis_type="VIDEO",
+            frame_times=[0.25], frame_count=1, store=False,
+        )
+        neighbor = Path("neighbor")
+        neighbor.write_bytes(b"separate tar member")
+        archive_path = tmp_path / "movie.tar"
+        with tarfile.open(archive_path, "w", format=tarfile.PAX_FORMAT) as archive:
+            archive.add(neighbor)
+            archive.add(movie)
+            archive.add(neighbor, arcname="after-movie")
+        create_tar_index(str(archive_path), "movie.tar.idx")
+        for tar_name in (archive_path.name, "missing.tar"):
+            manager.add_archival_storage("fs", "local", str(tmp_path), tar_name, "movie.tar.idx")
+        (uuid,) = manager.con.execute("select uuid from dataset where fileformat='VIDEO'").fetchone()
+        (offset,) = manager.con.execute("select offset_data from archiveidx limit 1").fetchone()
+    finally:
+        manager.close()
+    movie.rename(movie.with_suffix(".offline"))
+    return campaign, archive_path, uuid, offset, payload
+
+
+def test_indexed_tar_video_serves_full_and_bounded_ranges(indexed_tar_video):
+    campaign, archive_path, uuid, offset, payload = indexed_tar_video
+
+    async def check():
+        callbacks = []
+        server = SimpleNamespace(
+            controller=SimpleNamespace(on_server_bind=SimpleNamespace(add=callbacks.append))
+        )
+        register_campaign_media_route(server, str(campaign))
+        app = web.Application()
+        callbacks[0](SimpleNamespace(app=app))
+        async with TestClient(TestServer(app)) as client:
+            url = f"/pulsar-media/{uuid}"
+            response = await client.head(url)
+            assert response.status == 200
+            assert int(response.headers["Content-Length"]) == len(payload)
+            assert await response.read() == b""
+
+            response = await client.get(url)
+            assert response.status == 200
+            assert response.headers["Content-Type"] == "video/mp4"
+            assert response.headers["Accept-Ranges"] == "bytes"
+            assert await response.read() == payload
+
+            with patch("pulsar.campaign_media._video_chunks", wraps=_video_chunks) as reads:
+                response = await client.get(url, headers={"Range": "bytes=1020-1035"})
+                assert response.status == 206
+                assert response.headers["Content-Range"] == f"bytes 1020-1035/{len(payload)}"
+                assert await response.read() == payload[1020:1036]
+                assert reads.call_args.args[1] == 16
+
+            for header in ("bytes=-12", f"bytes={len(payload) - 12}-"):
+                response = await client.get(url, headers={"Range": header})
+                assert response.status == 206
+                assert await response.read() == b"end of movie"
+
+            response = await client.get(url, headers={"Range": f"bytes={len(payload)}-"})
+            assert response.status == 416
+            assert response.headers["Content-Range"] == f"bytes */{len(payload)}"
+
+            with archive_path.open("r+b") as archive:
+                archive.truncate(offset + len(payload) - 1)
+            response = await client.get(url)
+            assert response.status == 404
+
+    asyncio.run(check())
+
+
+def test_tar_video_preview_stages_only_the_indexed_member(indexed_tar_video):
+    campaign, _, uuid, _, payload = indexed_tar_video
+    png = io.BytesIO()
+    Image.new("RGB", (8, 8), "green").save(png, format="PNG")
+
+    def decode(command, **kwargs):
+        assert command[0] == "ffmpeg"
+        assert Path(command[command.index("-i") + 1]).read_bytes() == payload
+        assert "select=eq(n\\,0)" in command
+        return SimpleNamespace(stdout=png.getvalue())
+
+    with patch("pulsar.campaign_media.subprocess.run", side_effect=decode):
+        preview = read_campaign_preview({
+            "campaign_path": str(campaign), "video_uuid": uuid, "video_frame_index": 0,
+        })
+    with Image.open(io.BytesIO(preview)) as image:
+        assert image.format == "JPEG"
+        assert image.getpixel((4, 4))[1] > 100
+    with patch(
+        "pulsar.campaign_media.read_archived_image", return_value=(png.getvalue(), "image/png")
+    ), patch("pulsar.campaign_media._open_tar_video") as open_member:
+        assert read_campaign_preview({
+            "campaign_path": str(campaign), "video_uuid": uuid, "uuid": "poster",
+        })
+        open_member.assert_not_called()
+
+
+def test_indexed_tar_video_appears_under_its_source_variable(indexed_tar_video):
+    campaign, _, uuid, _, _ = indexed_tar_video
+    with closing(open_sqlite_collection(
+        str(campaign), db_path=str(campaign.with_suffix(".sqlite"))
+    )) as collection:
+        parse_campaign(str(campaign), collection)
+        (tile,) = CampaignDb(collection).get_first_movie_tiles_for_variable("P")
+        assert tile["source_dataset"] == "simulation/analysis"
+        assert tile["visualization_name"] == "diagnostic-images"
+        assert tile["src"] == f"/pulsar-media/{uuid}"
+        assert tile["time_values"] == [0.25]
 
 
 class CampaignMediaTests(unittest.TestCase):
