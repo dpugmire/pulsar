@@ -3893,6 +3893,11 @@ def parse_campaign(
     dataset_rows = _load_campaign_dataset_rows(campaign_path)
     dataset_names = [row["name"] for row in dataset_rows if row.get("name")]
     campaign_timeseries = _load_campaign_timeseries(campaign_path)
+    series_by_dataset = {
+        dataset: series
+        for series, datasets in campaign_timeseries.items()
+        for dataset in datasets
+    }
     campaign_schema = _load_campaign_schema(
         campaign_path,
         dataset_names,
@@ -4406,14 +4411,22 @@ def parse_campaign(
             ]
             for record in variable_records:
                 physical_var = record["physical_var"]
+                source_file = record["source_dataset"]
+                source_dataset = source_file
+                series = series_by_dataset.get(source_file)
+                # ADIOS can expose a series under one path while the movie's
+                # associations still name the individual BP files it used.
+                if series and f"{series}/{physical_var}" in vars_dict:
+                    source_dataset = series
+                source_schema = _schema_metadata_for_file(schema_context, source_dataset)
                 document = {
                     "campaign_path": campaign_path,
                     "file": "",
                     "variable_id": physical_var,
                     "variable_name": record["logical_var"],
                     "variable_name_physical": physical_var,
-                    "source_dataset": record["source_dataset"],
-                    "visualization_source_dataset": record["source_dataset"],
+                    "source_dataset": source_dataset,
+                    "visualization_source_dataset": source_file,
                     "visualization_name": visualization_name,
                     "visualization_kind": str(
                         visualization_api_entry.get("visualization_kind", "") or ""
@@ -4450,6 +4463,10 @@ def parse_campaign(
                     "association_source": "visualization-api",
                     "movie_cache": 1,
                 }
+                # Copy source identity without replacing the movie's timeline.
+                for key in ("schema_name", "schema_file_group", "schema_role", "schema_mode"):
+                    if key in source_schema:
+                        document[key] = source_schema[key]
                 if activity_provenance:
                     document["visualization_activity_provenance"] = (
                         activity_provenance
