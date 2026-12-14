@@ -1,4 +1,4 @@
-"""Serve campaign media from embedded payloads and local archives."""
+"""Serve campaign media from embedded payloads, local archives and local files."""
 
 import asyncio
 import math
@@ -6,6 +6,7 @@ import mimetypes
 import os
 import re
 import sqlite3
+import stat
 import subprocess
 import tarfile
 import tempfile
@@ -129,12 +130,67 @@ def _open_tar_video(
     return None
 
 
+def _open_file_video(
+    campaign_path: str, dataset_uuid: str
+) -> tuple[BinaryIO, int, int] | None:
+    """Open a video registered by file path only (not embedded, not archived).
+
+    This is the replica that ``Manager.video(..., store=False)`` records: the
+    replica's directory plus its name. Only regular ``.mp4`` files are served,
+    because the media route always answers with ``video/mp4``.
+    """
+    if not _UUID_PATTERN.fullmatch(str(dataset_uuid or "")):
+        return None
+    path = Path(campaign_path).expanduser()
+    try:
+        with closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)) as con:
+            rows = con.execute(
+                """
+                select dir.name, r.name
+                from dataset as d
+                join replica as r on r.datasetid = d.rowid
+                join directory as dir on dir.rowid = r.dirid
+                where d.uuid = ? and upper(d.fileformat) = 'VIDEO'
+                  and d.deltime = 0 and r.deltime = 0 and coalesce(r.keyid, 0) = 0
+                  and coalesce(r.archiveid, 0) = 0 and r.name != ''
+                order by r.rowid desc
+                """,
+                (dataset_uuid,),
+            ).fetchall()
+    except (sqlite3.Error, OSError):
+        return None
+
+    for directory, name in rows:
+        stream = None
+        try:
+            video_path = Path(directory).expanduser() / name
+            # is_file() first so a FIFO or device is never opened (open would block).
+            if video_path.suffix.lower() != ".mp4" or not video_path.is_file():
+                continue
+            stream = video_path.open("rb", buffering=0)
+            status = os.fstat(stream.fileno())
+            if not stat.S_ISREG(status.st_mode) or status.st_size <= 0:
+                continue
+            result = (stream, 0, status.st_size)
+            stream = None  # Ownership passes to the caller.
+            return result
+        except (OSError, TypeError, ValueError):
+            continue
+        finally:
+            if stream is not None:
+                stream.close()
+    return None
+
+
 def _open_video(campaign_paths, dataset_uuid):
     for path in campaign_paths:
         payload = read_embedded_video(path, dataset_uuid)
         if payload is not None:
             return BytesIO(payload), 0, len(payload)
         member = _open_tar_video(path, dataset_uuid)
+        if member is not None:
+            return member
+        member = _open_file_video(path, dataset_uuid)
         if member is not None:
             return member
     return None
@@ -372,6 +428,8 @@ def read_campaign_preview(descriptor):
             payload = result[0]
     if payload is None and archived_video:
         member = _open_tar_video(descriptor["campaign_path"], archived_video)
+        if member is None:
+            member = _open_file_video(descriptor["campaign_path"], archived_video)
         if member is not None:
             stream, offset, size = member
             with stream:

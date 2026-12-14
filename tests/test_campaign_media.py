@@ -25,6 +25,7 @@ from ingest_campaign import (
 )
 from pulsar.campaign_media import (
     _byte_range,
+    _open_file_video,
     _video_chunks,
     read_archived_image,
     read_campaign_preview,
@@ -164,6 +165,135 @@ def test_indexed_tar_video_appears_under_its_source_variable(indexed_tar_video):
         assert tile["visualization_name"] == "diagnostic-images"
         assert tile["src"] == f"/pulsar-media/{uuid}"
         assert tile["time_values"] == [0.25]
+
+
+@pytest.fixture
+def plain_file_video(tmp_path, monkeypatch):
+    """A video registered by path only: not embedded and not in any tar."""
+    manager_module = pytest.importorskip("hpc_campaign.manager")
+
+    monkeypatch.chdir(tmp_path)
+    campaign = tmp_path / "campaign.aca"
+    movie = Path("simulation") / "diagnostic-images.mp4"
+    movie.parent.mkdir(parents=True)
+    payload = bytes(range(256)) * 5000 + b"end of movie"
+    movie.write_bytes(payload)
+    manager = manager_module.Manager(
+        archive=str(campaign), campaign_store=str(tmp_path), hostname="local"
+    )
+    try:
+        with Stream("analysis.bp", "w") as stream:
+            stream.begin_step()
+            stream.write("P", np.arange(4))
+            stream.end_step()
+        manager.data("analysis.bp", name="simulation/analysis")
+        manager.video(
+            movie, name="simulation/analysis/diagnostic-images",
+            source_dataset="simulation/analysis", variables=["P"], vis_type="VIDEO",
+            frame_times=[0.25], frame_count=1, store=False,
+        )
+        (uuid,) = manager.con.execute("select uuid from dataset where fileformat='VIDEO'").fetchone()
+    finally:
+        manager.close()
+    return campaign, tmp_path / movie, uuid, payload
+
+
+def _media_client_app(campaign):
+    callbacks = []
+    server = SimpleNamespace(
+        controller=SimpleNamespace(on_server_bind=SimpleNamespace(add=callbacks.append))
+    )
+    register_campaign_media_route(server, str(campaign))
+    app = web.Application()
+    callbacks[0](SimpleNamespace(app=app))
+    return app
+
+
+def test_plain_file_video_serves_full_and_bounded_ranges(plain_file_video):
+    campaign, movie, uuid, payload = plain_file_video
+
+    async def check():
+        async with TestClient(TestServer(_media_client_app(campaign))) as client:
+            url = f"/pulsar-media/{uuid}"
+            response = await client.get(url)
+            assert response.status == 200
+            assert response.headers["Content-Type"] == "video/mp4"
+            assert await response.read() == payload
+
+            response = await client.get(url, headers={"Range": "bytes=1020-1035"})
+            assert response.status == 206
+            assert response.headers["Content-Range"] == f"bytes 1020-1035/{len(payload)}"
+            assert await response.read() == payload[1020:1036]
+
+            response = await client.get(url, headers={"Range": "bytes=-12"})
+            assert response.status == 206
+            assert await response.read() == b"end of movie"
+
+            movie.rename(movie.with_suffix(".gone"))
+            response = await client.get(url)
+            assert response.status == 404
+
+    asyncio.run(check())
+
+
+def test_plain_file_video_only_serves_regular_mp4_files(plain_file_video):
+    campaign, movie, uuid, payload = plain_file_video
+    campaign_path = str(campaign)
+
+    assert _open_file_video(campaign_path, "../outside") is None
+    assert _open_file_video(campaign_path, "0" * 32) is None
+
+    stream, offset, size = _open_file_video(campaign_path, uuid)
+    with stream:
+        assert (offset, size) == (0, len(payload))
+        assert stream.read(4) == payload[:4]
+
+    # Same file under a name that is not .mp4 is refused.
+    renamed = movie.with_suffix(".bin")
+    movie.rename(renamed)
+    with closing(sqlite3.connect(campaign_path)) as con:
+        con.execute("update replica set name = ?", ("simulation/diagnostic-images.bin",))
+        con.commit()
+    assert _open_file_video(campaign_path, uuid) is None
+
+    # A directory named like a movie is refused.
+    renamed.unlink()
+    movie.mkdir()
+    with closing(sqlite3.connect(campaign_path)) as con:
+        con.execute("update replica set name = ?", ("simulation/diagnostic-images.mp4",))
+        con.commit()
+    assert _open_file_video(campaign_path, uuid) is None
+
+
+def test_plain_file_video_skips_archived_and_encrypted_replicas(plain_file_video):
+    campaign, _, uuid, _ = plain_file_video
+    campaign_path = str(campaign)
+    with closing(sqlite3.connect(campaign_path)) as con:
+        con.execute("update replica set archiveid = 1")
+        con.commit()
+    assert _open_file_video(campaign_path, uuid) is None
+    with closing(sqlite3.connect(campaign_path)) as con:
+        con.execute("update replica set archiveid = 0, keyid = 1")
+        con.commit()
+    assert _open_file_video(campaign_path, uuid) is None
+
+
+def test_plain_file_video_preview_uses_the_file(plain_file_video):
+    campaign, _, uuid, payload = plain_file_video
+    png = io.BytesIO()
+    Image.new("RGB", (8, 8), "green").save(png, format="PNG")
+
+    def decode(command, **kwargs):
+        assert command[0] == "ffmpeg"
+        assert Path(command[command.index("-i") + 1]).read_bytes() == payload
+        return SimpleNamespace(stdout=png.getvalue())
+
+    with patch("pulsar.campaign_media.subprocess.run", side_effect=decode):
+        preview = read_campaign_preview({
+            "campaign_path": str(campaign), "video_uuid": uuid, "video_frame_index": 0,
+        })
+    with Image.open(io.BytesIO(preview)) as image:
+        assert image.format == "JPEG"
 
 
 class CampaignMediaTests(unittest.TestCase):
